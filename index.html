@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HTML Viewer</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: #ffffff;
+    color: #222222;
+    font-family: Arial, "Yu Gothic UI", Meiryo, sans-serif;
+    font-size: 13px;
+}
+
+main {
+    display: grid;
+    grid-template-columns: 40% 60%;
+    height: 100vh;
+    height: 100dvh;
+}
+
+.editor {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border-right: 1px solid #cccccc;
+}
+
+.toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px;
+    border-bottom: 1px solid #dddddd;
+    background: #ffffff;
+}
+
+button, select {
+    padding: 6px 10px;
+    background: #ffffff;
+    color: #222222;
+    border: 1px solid #bbbbbb;
+    border-radius: 3px;
+    font: inherit;
+}
+
+button {
+    cursor: pointer;
+}
+
+button:hover {
+    background: #eeeeee;
+}
+
+label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+textarea {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    padding: 12px;
+    border: none;
+    outline: none;
+    resize: none;
+    background: #ffffff;
+    color: #222222;
+    font: 13px/1.6 Consolas, monospace;
+    tab-size: 2;
+    white-space: pre;
+    overflow: auto;
+}
+
+.status {
+    padding: 7px 10px;
+    border-top: 1px solid #dddddd;
+    color: #666666;
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+.preview {
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    background: #ffffff;
+}
+
+.page-label {
+    padding: 8px 12px;
+    background: #f5f5f5;
+    border-bottom: 1px solid #dddddd;
+    font-size: 12px;
+}
+
+iframe {
+    display: block;
+    width: 100%;
+    height: 85vh;
+    border: 0;
+    border-bottom: 1px solid #cccccc;
+    background: #ffffff;
+}
+
+iframe.single {
+    height: 100%;
+    border: none;
+}
+
+.empty {
+    padding: 20px;
+    color: #888888;
+}
+
+@media (max-width: 700px) {
+    main {
+        grid-template-columns: 100%;
+        grid-template-rows: 40% 60%;
+    }
+
+    .editor {
+        border-right: none;
+        border-bottom: 1px solid #cccccc;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<main>
+
+    <section class="editor">
+
+        <div class="toolbar">
+
+            <select id="language" aria-label="コードの種類">
+                <option value="html">HTML</option>
+                <option value="css">CSS</option>
+                <option value="js">JavaScript</option>
+            </select>
+
+            <button id="format">整形</button>
+
+            <label>
+                <input type="checkbox" id="allowJS">
+                JavaScript実行
+            </label>
+
+        </div>
+
+        <textarea
+            id="source"
+            aria-label="ソースコード"
+            placeholder="ここにHTMLコードを貼り付けてください。"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            wrap="off"
+        ></textarea>
+
+        <div class="status" id="status">
+            0 行 / 0 文字
+        </div>
+
+    </section>
+
+    <section class="preview" id="preview">
+        <div class="empty">
+            プレビュー
+        </div>
+    </section>
+
+</main>
+
+<script>
+"use strict";
+
+const source = document.getElementById("source");
+const preview = document.getElementById("preview");
+const status = document.getElementById("status");
+const language = document.getElementById("language");
+const allowJS = document.getElementById("allowJS");
+
+const indent = n => "  ".repeat(Math.max(0, n));
+
+let timer;
+
+
+/* ========================================
+   HTMLの解析
+======================================== */
+
+function tokenizeHTML(text) {
+
+    const pattern =
+        /<!--[\s\S]*?(?:-->|$)|<(script|style|pre|textarea|title|svg|math|noscript|xmp|iframe|noembed|noframes)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<![^>]*>|<\/?[a-z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>|[^<]+|</gi;
+
+    return text.match(pattern) || [];
+}
+
+
+function tagName(token) {
+
+    const match = token.match(
+        /^<\/?([a-z][\w:-]*)/i
+    );
+
+    return match ? match[1].toLowerCase() : "";
+}
+
+
+/* ========================================
+   複数HTML文書の分割
+======================================== */
+
+function splitHTML(text) {
+
+    const documents = [];
+    const tokens = tokenizeHTML(text);
+
+    let current = "";
+    let hasHTML = false;
+    let hasDoctype = false;
+    let closedHTML = false;
+
+    function finish() {
+
+        if (current.trim()) {
+            documents.push(current);
+        }
+
+        current = "";
+        hasHTML = false;
+        hasDoctype = false;
+        closedHTML = false;
+    }
+
+    for (const token of tokens) {
+
+        const isDoctype =
+            /^<!doctype\s+html\b/i.test(token);
+
+        const isHTMLStart =
+            /^<html(?=[\s>])/i.test(token);
+
+        const isHTMLEnd =
+            /^<\/html\s*>/i.test(token);
+
+        if (
+            isDoctype &&
+            current.trim() &&
+            (hasHTML || hasDoctype || closedHTML)
+        ) {
+            finish();
+        }
+
+        if (
+            isHTMLStart &&
+            (hasHTML || closedHTML)
+        ) {
+            finish();
+        }
+
+        current += token;
+
+        if (isDoctype) {
+            hasDoctype = true;
+        }
+
+        if (isHTMLStart) {
+            hasHTML = true;
+        }
+
+        if (isHTMLEnd) {
+            closedHTML = true;
+        }
+    }
+
+    finish();
+
+    return documents;
+}
+
+
+/* ========================================
+   ステータス
+======================================== */
+
+function updateStatus(message = "") {
+
+    const text = source.value;
+
+    const lines = text
+        ? text.split("\n").length
+        : 0;
+
+    status.textContent =
+        lines.toLocaleString() + " 行 / " +
+        text.length.toLocaleString() + " 文字" +
+        (message ? " / " + message : "");
+}
+
+
+/* ========================================
+   プレビューの安全設定
+======================================== */
+
+function previewDocument(html) {
+
+    const policy = [
+        "default-src 'none'",
+
+        allowJS.checked
+            ? "script-src 'unsafe-inline'"
+            : "script-src 'none'",
+
+        "style-src 'unsafe-inline'",
+        "img-src data: blob:",
+        "font-src data:",
+        "media-src data: blob:",
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "object-src 'none'",
+        "worker-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'"
+    ].join("; ");
+
+    const meta =
+        '<meta http-equiv="Content-Security-Policy"' +
+        ' content="' + policy + '">\n';
+
+    const doctype = html.match(
+        /^\s*<!doctype\s+html[^>]*>/i
+    );
+
+    const position = doctype
+        ? doctype[0].length
+        : 0;
+
+    return (
+        html.slice(0, position) +
+        "\n" + meta +
+        html.slice(position)
+    );
+}
+
+
+/* ========================================
+   自動プレビュー
+======================================== */
+
+function showMessage(text) {
+
+    const element = document.createElement("div");
+
+    element.className = "empty";
+    element.textContent = text;
+
+    preview.replaceChildren(element);
+}
+
+
+function render() {
+
+    preview.replaceChildren();
+
+    if (!source.value.trim()) {
+        showMessage("プレビュー");
+        updateStatus();
+        return;
+    }
+
+    if (language.value !== "html") {
+        showMessage("CSS・JavaScript単体の整形モード");
+        updateStatus();
+        return;
+    }
+
+    const documents = splitHTML(source.value);
+
+    documents.forEach((html, index) => {
+
+        if (documents.length > 1) {
+
+            const label =
+                document.createElement("div");
+
+            label.className = "page-label";
+
+            label.textContent =
+                "HTML " + (index + 1) +
+                " / " + documents.length;
+
+            preview.appendChild(label);
+        }
+
+        const frame = document.createElement("iframe");
+
+        frame.title =
+            "HTML " + (index + 1);
+
+        frame.referrerPolicy = "no-referrer";
+
+        frame.setAttribute(
+            "sandbox",
+            allowJS.checked
+                ? "allow-scripts"
+                : ""
+        );
+
+        if (documents.length === 1) {
+            frame.className = "single";
+        }
+
+        frame.srcdoc = previewDocument(html);
+
+        preview.appendChild(frame);
+    });
+
+    updateStatus(
+        documents.length + " 件のHTML"
+    );
+}
+
+
+function scheduleRender() {
+
+    clearTimeout(timer);
+
+    updateStatus();
+
+    timer = setTimeout(render, 400);
+}
+
+
+source.addEventListener(
+    "input",
+    scheduleRender
+);
+
+language.addEventListener(
+    "change",
+    scheduleRender
+);
+
+allowJS.addEventListener(
+    "change",
+    () => {
+        clearTimeout(timer);
+        render();
+    }
+);
+
+
+/* ========================================
+   CSS・JavaScriptの簡易整形
+======================================== */
+
+function formatCode(text, mode, base = 0) {
+
+    const isJS = mode === "js";
+
+    let result = "";
+    let pending = "";
+
+    let depth = 0;
+    let parentheses = 0;
+    let brackets = 0;
+
+    let nextLine = false;
+    let previous = "";
+
+    let i = 0;
+
+
+    function append(value, force = false) {
+
+        const existingNewline =
+            /[\r\n\u2028\u2029]/.test(pending);
+
+        if (!result) {
+
+            result += indent(base + depth);
+
+        } else if (force || existingNewline) {
+
+            const breaks = pending.match(
+                /\r\n|[\r\n\u2028\u2029]/g
+            );
+
+            result += "\n".repeat(
+                breaks ? Math.min(breaks.length, 2) : 1
+            );
+
+            result += indent(base + depth);
+
+        } else {
+
+            result += pending;
+        }
+
+        result += value;
+
+        pending = "";
+        nextLine = false;
+        previous = value;
+    }
+
+
+    function readString(start) {
+
+        const quote = text[start];
+
+        for (
+            let position = start + 1;
+            position < text.length;
+            position++
+        ) {
+
+            if (text[position] === "\\") {
+                position++;
+                continue;
+            }
+
+            if (
+                quote === "`" &&
+                text[position] === "$" &&
+                text[position + 1] === "{"
+            ) {
+                throw new Error(
+                    "テンプレート式を含むコードは原文を維持"
+                );
+            }
+
+            if (text[position] === quote) {
+                return position + 1;
+            }
+        }
+
+        throw new Error(
+            "閉じられていない文字列"
+        );
+    }
+
+
+    while (i < text.length) {
+
+        const ch = text[i];
+        const next = text[i + 1];
+
+
+        // 空白
+
+        if (/\s/.test(ch)) {
+
+            pending += ch;
+            i++;
+            continue;
+        }
+
+
+        // ブロックコメント
+
+        if (ch === "/" && next === "*") {
+
+            const end = text.indexOf("*/", i + 2);
+
+            if (end < 0) {
+                throw new Error(
+                    "閉じられていないコメント"
+                );
+            }
+
+            append(
+                text.slice(i, end + 2),
+                nextLine
+            );
+
+            i = end + 2;
+            continue;
+        }
+
+
+        // JavaScriptの行コメント
+
+        if (isJS && ch === "/" && next === "/") {
+
+            let end = i + 2;
+
+            while (
+                end < text.length &&
+                !/[\r\n\u2028\u2029]/.test(text[end])
+            ) {
+                end++;
+            }
+
+            append(
+                text.slice(i, end),
+                nextLine
+            );
+
+            i = end;
+            continue;
+        }
+
+
+        // 文字列
+
+        if (
+            ch === '"' ||
+            ch === "'" ||
+            (isJS && ch === "`")
+        ) {
+
+            const end = readString(i);
+
+            append(
+                text.slice(i, end),
+                nextLine
+            );
+
+            i = end;
+            continue;
+        }
+
+
+        // 正規表現と除算の誤判定を避ける
+
+        if (isJS && ch === "/") {
+
+            throw new Error(
+                "正規表現・除算を含むコードは原文を維持"
+            );
+        }
+
+
+        // CSSのエスケープ文字
+
+        if (!isJS && ch === "\\") {
+
+            const match = text.slice(i).match(
+                /^\\(?:[0-9a-f]{1,6}(?:\r\n|[ \t\r\n\f])?|[\s\S])/i
+            );
+
+            const value = match
+                ? match[0]
+                : ch;
+
+            append(value, nextLine);
+
+            i += value.length;
+            continue;
+        }
+
+
+        // 括弧
+
+        if (ch === "(") parentheses++;
+        if (ch === ")") parentheses--;
+
+        if (ch === "[") brackets++;
+        if (ch === "]") brackets--;
+
+        if (parentheses < 0 || brackets < 0) {
+            throw new Error("括弧の対応を確認");
+        }
+
+
+        // CSSの関数・属性セレクター内は維持
+
+        const protectedCSS =
+            !isJS &&
+            (parentheses > 0 || brackets > 0);
+
+
+        // 開始波括弧
+
+        if (ch === "{" && !protectedCSS) {
+
+            append(ch, nextLine);
+
+            depth++;
+
+            nextLine = true;
+
+            i++;
+            continue;
+        }
+
+
+        // 終了波括弧
+
+        if (ch === "}" && !protectedCSS) {
+
+            if (depth === 0) {
+                throw new Error("括弧の対応を確認");
+            }
+
+            depth--;
+
+            append(
+                ch,
+                previous !== "{"
+            );
+
+            if (!isJS) {
+                nextLine = true;
+            }
+
+            i++;
+            continue;
+        }
+
+
+        // セミコロン
+
+        if (
+            ch === ";" &&
+            parentheses === 0 &&
+            brackets === 0
+        ) {
+
+            append(ch, false);
+
+            nextLine = true;
+
+            i++;
+            continue;
+        }
+
+
+        append(ch, nextLine);
+
+        i++;
+    }
+
+
+    if (
+        depth !== 0 ||
+        parentheses !== 0 ||
+        brackets !== 0
+    ) {
+        throw new Error(
+            "閉じられていない括弧"
+        );
+    }
+
+    return result + pending;
+}
+
+
+/* ========================================
+   HTML整形
+======================================== */
+
+const blockTags = new Set([
+    "html", "head", "body",
+    "meta", "link", "title",
+    "style", "script",
+    "header", "footer", "main",
+    "section", "article", "aside",
+    "nav", "div", "p",
+    "h1", "h2", "h3",
+    "h4", "h5", "h6",
+    "ul", "ol", "li",
+    "dl", "dt", "dd",
+    "table", "thead", "tbody",
+    "tfoot", "tr", "th", "td",
+    "form", "fieldset",
+    "figure", "figcaption",
+    "blockquote", "pre", "hr",
+    "details", "summary",
+    "template", "dialog"
+]);
+
+const voidTags = new Set([
+    "area", "base", "br", "col",
+    "embed", "hr", "img", "input",
+    "link", "meta", "param",
+    "source", "track", "wbr"
+]);
+
+
+function isBlock(token) {
+
+    return (
+        /^<!doctype\b/i.test(token) ||
+        blockTags.has(tagName(token))
+    );
+}
+
+
+function formatHTML(text, warnings) {
+
+    const tokens = tokenizeHTML(text);
+    const stack = [];
+
+    let result = "";
+    let pending = "";
+    let previous = "";
+
+
+    for (let token of tokens) {
+
+        if (/^[ \t\r\n\f]+$/.test(token)) {
+
+            pending += token;
+            continue;
+        }
+
+
+        const name = tagName(token);
+
+        const closing =
+            /^<\//.test(token);
+
+        const raw =
+            /^<(script|style|pre|textarea|title|svg|math|noscript|xmp|iframe|noembed|noframes)\b/i
+                .test(token);
+
+
+        if (closing && blockTags.has(name)) {
+
+            const position = stack.lastIndexOf(name);
+
+            if (position >= 0) {
+                stack.length = position;
+            }
+        }
+
+
+        if (
+            result &&
+            isBlock(previous) &&
+            isBlock(token)
+        ) {
+
+            result += "\n" + indent(stack.length);
+
+        } else {
+
+            result += pending;
+        }
+
+        pending = "";
+
+
+        // HTML内のCSS・JavaScript
+
+        const embedded = token.match(
+            /^(<(script|style)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>)([\s\S]*)(<\/\2\s*>)$/i
+        );
+
+        if (embedded) {
+
+            const tag = embedded[2].toLowerCase();
+
+            const mode =
+                tag === "style"
+                    ? "css"
+                    : "js";
+
+            const typeMatch = embedded[1].match(
+                /\stype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+            );
+
+            const type = typeMatch
+                ? (
+                    typeMatch[1] ||
+                    typeMatch[2] ||
+                    typeMatch[3] ||
+                    ""
+                ).toLowerCase()
+                : "";
+
+            const supported = mode === "css"
+                ? (!type || type === "text/css")
+                : [
+                    "",
+                    "module",
+                    "text/javascript",
+                    "application/javascript"
+                ].includes(type);
+
+            if (supported && embedded[3].trim()) {
+
+                try {
+
+                    token =
+                        embedded[1] +
+                        "\n" +
+                        formatCode(
+                            embedded[3],
+                            mode,
+                            stack.length + 1
+                        ) +
+                        "\n" +
+                        indent(stack.length) +
+                        embedded[4];
+
+                } catch (error) {
+
+                    warnings.push(error.message);
+                }
+            }
+        }
+
+
+        result += token;
+
+
+        if (
+            name &&
+            blockTags.has(name) &&
+            !closing &&
+            !raw &&
+            !voidTags.has(name)
+        ) {
+
+            stack.push(name);
+        }
+
+        previous = token;
+    }
+
+    return result + pending;
+}
+
+
+/* ========================================
+   整形ボタン
+======================================== */
+
+document.getElementById("format")
+    .addEventListener("click", () => {
+
+        const original = source.value;
+        const mode = language.value;
+
+        const warnings = [];
+
+        if (!original.trim()) {
+            return;
+        }
+
+        try {
+
+            let formatted;
+
+            if (mode === "html") {
+
+                formatted = splitHTML(original)
+                    .map(html =>
+                        formatHTML(html, warnings)
+                    )
+                    .join("\n\n");
+
+            } else {
+
+                formatted = formatCode(
+                    original,
+                    mode
+                );
+            }
+
+            source.focus();
+            source.select();
+
+            let replaced = false;
+
+            try {
+
+                replaced = document.execCommand(
+                    "insertText",
+                    false,
+                    formatted
+                );
+
+            } catch (error) {
+                replaced = false;
+            }
+
+            if (!replaced) {
+                source.value = formatted;
+            }
+
+            source.setSelectionRange(0, 0);
+
+            clearTimeout(timer);
+
+            render();
+
+            updateStatus(
+                warnings.length
+                    ? "一部未整形：" +
+                      [...new Set(warnings)].join(" / ")
+                    : "整形完了"
+            );
+
+        } catch (error) {
+
+            updateStatus(
+                "未整形：" + error.message
+            );
+        }
+    });
+
+
+/* ========================================
+   Tabキーによるインデント
+======================================== */
+
+source.addEventListener("keydown", event => {
+
+    if (event.key !== "Tab" || event.shiftKey) {
+        return;
+    }
+
+    event.preventDefault();
+
+    source.setRangeText(
+        "  ",
+        source.selectionStart,
+        source.selectionEnd,
+        "end"
+    );
+
+    scheduleRender();
+});
+
+
+/* ========================================
+   初期表示
+======================================== */
+
+updateStatus();
+
+</script>
+
+</body>
+</html>
